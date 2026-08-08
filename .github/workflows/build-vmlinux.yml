@@ -1,1 +1,98 @@
+name: Build SM8475 vmlinux
 
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify source package
+        run: |
+          ls -lh android_15.0_kernel_SM8475.tar.gz
+          tar -tf android_15.0_kernel_SM8475.tar.gz | head -5
+
+      - name: Install dependencies
+        run: |
+          sudo apt update
+          sudo apt install -y \
+            clang lld llvm bc bison flex \
+            libssl-dev libelf-dev libncurses-dev \
+            dwarves ccache make tar xz-utils
+
+      - name: Extract kernel source
+        run: |
+          mkdir -p kernel
+          # 自动检测顶层目录结构
+          FIRST_DIR=$(tar -tf android_15.0_kernel_SM8475.tar.gz | head -1 | cut -d/ -f1)
+          echo "Tarball top-level entry: $FIRST_DIR"
+          if tar -tf android_15.0_kernel_SM8475.tar.gz | grep -q "^${FIRST_DIR}Makefile"; then
+            echo "Layout A: source at root of archive"
+            tar -xzf android_15.0_kernel_SM8475.tar.gz -C kernel
+            # 如果多了一层目录，移出来
+            if [ -d "kernel/${FIRST_DIR}" ]; then
+              mv "kernel/${FIRST_DIR}"/* kernel/
+              rmdir "kernel/${FIRST_DIR}"
+            fi
+          else
+            echo "Layout B: source nested one level"
+            tar -xzf android_15.0_kernel_SM8475.tar.gz -C kernel --strip-components=1
+          fi
+          ls kernel/Makefile || { echo "ERROR: Makefile not found"; exit 1; }
+
+      - name: Configure kernel
+        working-directory: kernel
+        run: |
+          export ARCH=arm64
+          export LLVM=1 LLVM_IAS=1
+          export CC=clang
+          export LD=ld.lld
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          make vendor_sm8475_defconfig
+          scripts/config --enable CONFIG_KALLSYMS
+          scripts/config --enable CONFIG_KALLSYMS_ALL
+          scripts/config --enable CONFIG_DEBUG_INFO
+          scripts/config --disable CONFIG_RANDOMIZE_BASE
+          # 显示关键配置确认
+          grep -E "CONFIG_KALLSYMS|CONFIG_DEBUG_INFO|CONFIG_RANDOMIZE_BASE" .config
+
+      - name: Build vmlinux
+        working-directory: kernel
+        run: |
+          export ARCH=arm64
+          export LLVM=1 LLVM_IAS=1
+          export CC=clang
+          export LD=ld.lld
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          # -j4 防 OOM（GitHub free runner 约 7GB RAM）
+          make -j4 vmlinux
+          ls -lh vmlinux
+
+      - name: Verify symbols
+        working-directory: kernel
+        run: |
+          echo "=== 关键符号检查 ==="
+          for s in init_task selinux_enforcing ashmem_misc_fops security_hook_heads kmalloc_caches; do
+            ADDR=$(nm vmlinux 2>/dev/null | awk -v sym="$s" '$3==sym{print $1; exit}')
+            if [ -n "$ADDR" ]; then
+              echo "  ✅ $s @ 0x$ADDR"
+            else
+              echo "  ❌ $s NOT FOUND"
+            fi
+          done
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm8475-vmlinux
+          path: |
+            kernel/vmlinux
+            kernel/System.map
+            kernel/.config
+          retention-days: 30
